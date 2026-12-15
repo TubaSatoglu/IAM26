@@ -7,7 +7,8 @@ Import it after run_g4.C has been run:
 
 event_gui(app)       particle/momentum controls, "Next event" button and the event view
 print_tracks(pmin)   table of the tracks of the last event
-show3d(pmin)         interactive 3D view (JSROOT) of the last event
+show3d(pmin)         interactive 3D view (JSROOT) of the last event; zoomed in e.g.
+                     show3d(center=crossing(x=45), size=0.3, deposits=True)
 run_macro('dEdx.C')  run an analysis macro, showing events and histograms while it runs
 """
 import json as json_module
@@ -133,6 +134,40 @@ std::string g4_tracks_json(double pmin) {
 ''')
 
 
+# loads JSROOT as ROOT's own notebook display does (JupyROOT, incl. RequireJS)
+# and calls run(Core); fail(err) reports errors
+_JSROOT_LOADER = """   const servers = ['/static/', 'https://root.cern/js/7.11.0/', 'https://jsroot.gsi.de/7.11.0/'],
+         path = 'build/jsroot';
+   if (typeof JSROOT !== 'undefined')
+      run(JSROOT);
+   else if (typeof requirejs !== 'undefined') {
+      servers.forEach((s, i) => { servers[i] = s + path; });
+      requirejs.config({ paths: { 'jsroot': servers } })(['jsroot'], run, fail);
+   } else {
+      const config = document.getElementById('jupyter-config-data');
+      if (config)
+         servers[0] = (JSON.parse(config.innerHTML || '{}')?.baseUrl || '/') + 'static/';
+      else
+         servers.shift();
+      (function load() {
+         if (!servers.length) return fail('could not load JSROOT');
+         import(servers.shift() + path + '.js').then(() => run(JSROOT), load);
+      })();
+   }
+"""
+
+
+# JSROOT draw options of the 3D view: transparent volumes (replaced by their
+# edges, see outline() in display3d_html: thin layers seen edge-on stay visible
+# as lines), axes, and an orthographic camera (parallel projection, no vanishing
+# point) that starts in the x-z plane (x to the right, z up) and can still be
+# rotated. JSROOT draws at most 10000 volumes by default;
+# the limits are raised so that e.g. all ~20000 strips of the tracker are drawn.
+# Above 10000 volumes JSROOT would use a web worker, which does not start in a
+# notebook (no geometry at all): noworker.
+_VIEW3D_OPTIONS = 'transp80;axis;orthoXOZ;can_rotate;overlaynone;noworker;maxnodes40000;maxfaces2000000'
+
+
 def _zip(json):
     """JS expression giving a promise of the JSON text; compressed when possible
        (ROOT's zipJSON handles at most 16 MB)"""
@@ -142,15 +177,89 @@ def _zip(json):
     return "Promise.resolve(" + json_module.dumps(json) + ")"
 
 
-def display3d_html(pmin=0.0, width=700, height=700, view=None):
-    """HTML: geometry + tracks of the last event in JSROOT.
+def _helices_json(npoints=400):
+    """fitted trajectories (THelix, e.g. drawn by tracking2.C) in the canvases,
+       in the format of g4_tracks_json. ROOT keeps only a few points of a THelix
+       (straight lines in between, off by up to ~1 mm over a tracker): the arc
+       through its first, middle and last point is sampled finely instead."""
+    helices = []
+
+    def walk(pad):
+        for o in pad.GetListOfPrimitives():
+            if o.InheritsFrom('TPad'):
+                walk(o)
+            elif o.InheritsFrom('THelix') and o.GetN() >= 2:
+                helices.append(o)
+    for c in ROOT.gROOT.GetListOfCanvases():
+        walk(c)
+    d = {'n': [], 'c': [], 'l': [], 'p': []}
+    for h in helices:
+        p = h.GetP()
+        pts = [[p[3 * i + k] for k in range(3)] for i in range(h.GetN())]
+        arc, radius = _arc(pts[0], pts[len(pts) // 2], pts[-1], npoints)
+        if arc is None:                # straight line (or too few points)
+            arc = pts
+        d['n'].append(len(arc))
+        d['c'].append(h.GetLineColor())
+        d['l'].append('fitted track' + (f'  R = {radius:.4g} cm' if radius else ''))
+        d['p'].extend(round(x, 4) for q in arc for x in q)
+    return json_module.dumps(d)
+
+
+def _arc(a, m, b, npoints):
+    """points of the circular arc from a through m to b, and its radius;
+       (None, None) if the three points are (nearly) on a line"""
+    import math
+    sub = lambda u, v: [u[i] - v[i] for i in range(3)]
+    dot = lambda u, v: sum(u[i] * v[i] for i in range(3))
+    cross = lambda u, v: [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    u, v = sub(m, a), sub(b, a)
+    n = cross(u, v)
+    nn = dot(n, n)
+    if nn < 1e-12 * dot(u, u) * dot(v, v):
+        return None, None
+    # centre of the circle through a, m, b
+    t = cross(n, u)
+    w = cross(v, n)
+    c = [a[i] + (dot(u, u) * w[i] + dot(v, v) * t[i]) / (2 * nn) for i in range(3)]
+    r0 = sub(a, c)
+    radius = math.sqrt(dot(r0, r0))
+    e1 = [x / radius for x in r0]
+    nl = math.sqrt(nn)
+    e2 = cross([x / nl for x in n], e1)
+    angle = lambda q: math.atan2(dot(sub(q, c), e2), dot(sub(q, c), e1)) % (2 * math.pi)
+    am, ab = angle(m), angle(b)
+    end = ab if am <= ab else ab - 2 * math.pi   # the way through m
+    return [[c[i] + radius * (math.cos(end * k / (npoints - 1)) * e1[i] + math.sin(end * k / (npoints - 1)) * e2[i])
+             for i in range(3)] for k in range(npoints)], radius
+
+
+# camera direction (towards the camera) and up direction of the plane views
+_PLANES = {'xz': ([0, -1, 0], [0, 0, 1]), 'xy': ([0, 0, 1], [0, 1, 0]), 'yz': ([1, 0, 0], [0, 0, 1])}
+
+
+def display3d_html(pmin=0.0, width=700, height=700, view=None, center=None, size=None,
+                   plane='xz', deposits=False):
+    """HTML: geometry + tracks of the last event in JSROOT, and the fitted
+       trajectories (THelix) drawn into a canvas, e.g. by tracking2.C.
        Hover over a track shows particle, track id and momentum.
        Views with the same `view` name share the camera: a new event is shown
-       with the orientation and zoom of the previous one."""
+       with the orientation and zoom of the previous one.
+       center, size, plane, deposits: see show3d"""
+    if plane not in _PLANES:
+        raise ValueError(f"plane must be one of {', '.join(_PLANES)}")
     color_tracks()
     geo = ROOT.gGeoManager
     jgeo = str(ROOT.TBufferJSON.ToJSON(geo.GetTopVolume(), 23))
     jtrk = str(ROOT.g4_tracks_json(pmin))
+    jdep = str(ROOT.g4_deposits_json(ROOT.TutorialApplication.Instance().depEMap(), ROOT.kRed)
+               if deposits else '{"n":[],"c":[],"l":[],"p":[]}')
+    jhel = _helices_json()
+    start = None                       # starting camera, if not the default view
+    if center is not None or size is not None or plane != 'xz':
+        start = {'dir': _PLANES[plane][0], 'up': _PLANES[plane][1],
+                 'center': None if center is None else [float(c) for c in center],
+                 'size': None if size is None else float(size)}
     div = 'g4disp_' + uuid.uuid4().hex
     # JSROOT loading as in ROOT's own notebook display (JupyROOT), incl. require.js
     return f"""
@@ -172,7 +281,7 @@ def display3d_html(pmin=0.0, width=700, height=700, view=None):
    }}
    function restore(p) {{
       const s = key && window.g4_views?.[key];
-      if (!s) return;
+      if (!s) return false;
       if (s.kind !== p.ctrl.camera_kind || s.overlay !== p.ctrl.camera_overlay) {{
          p.ctrl.camera_kind = s.kind;
          p.ctrl.camera_overlay = s.overlay;
@@ -186,6 +295,158 @@ def display3d_html(pmin=0.0, width=700, height=700, view=None):
       ctrl.target.fromArray(s.target);
       cam.lookAt(ctrl.target);
       ctrl.update?.();
+      p.render3D(0);
+      return true;
+   }}
+   function start(p) {{
+      // starting camera: looking at a plane, zoomed to a window of the given width
+      const s = {json_module.dumps(start)};
+      if (!s) return;
+      const cam = p.getCamera(), ctrl = p.getControls();
+      if (!cam?.isOrthographicCamera || !ctrl?.target) return;
+      const d = cam.position.distanceTo(ctrl.target);
+      if (s.center) ctrl.target.fromArray(s.center);
+      cam.up.fromArray(s.up);
+      cam.position.copy(ctrl.target).addScaledVector(cam.position.clone().fromArray(s.dir), d);
+      if (s.size) cam.zoom = (cam.right - cam.left) / s.size;
+      cam.updateProjectionMatrix();
+      cam.lookAt(ctrl.target);
+      ctrl.update?.();
+      p.render3D(0);
+   }}
+   function outline(p, Core) {{
+      // draw the volumes as their edges only: an edge between two triangles
+      // in the same plane (e.g. the diagonal of a box face) is left out.
+      // The faces stay in the scene but are not drawn.
+      const T = Core.THREE, top = p.getTopObject3D?.();
+      if (!T?.LineSegments || !top) return;
+      const cache = new Map();
+      function edges(geom) {{
+         if (cache.has(geom)) return cache.get(geom);
+         const pos = geom.getAttribute('position'), idx = geom.index, n = idx ? idx.count : pos.count,
+               map = new Map(), res = [];
+         const vtx = i => {{ const k = idx ? idx.getX(i) : i; return [pos.getX(k), pos.getY(k), pos.getZ(k)]; }};
+         const key = v => v.map(x => x.toFixed(4)).join(',');
+         for (let t = 0; t + 2 < n; t += 3) {{
+            const a = vtx(t), b = vtx(t + 1), c = vtx(t + 2),
+                  u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+                  nrm = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]],
+                  len = Math.hypot(...nrm);
+            if (!len) continue;
+            nrm.forEach((x, i) => {{ nrm[i] = x / len; }});
+            for (const [p1, p2] of [[a, b], [b, c], [c, a]]) {{
+               const k1 = key(p1), k2 = key(p2);
+               if (k1 === k2) continue;
+               const k = k1 < k2 ? k1 + '|' + k2 : k2 + '|' + k1, e = map.get(k);
+               if (!e)
+                  map.set(k, {{ pnt: [p1, p2], nrm, cnt: 1 }});
+               else {{
+                  e.cnt++;
+                  if (e.nrm[0] * nrm[0] + e.nrm[1] * nrm[1] + e.nrm[2] * nrm[2] < 0.9998) e.sharp = true;
+               }}
+            }}
+         }}
+         for (const e of map.values())
+            if (e.cnt === 1 || e.sharp) res.push(...e.pnt[0], ...e.pnt[1]);
+         cache.set(geom, res);
+         return res;
+      }}
+      const meshes = [];
+      top.traverse(o => {{ if (o.isMesh && o.geometry && o.material && !o.g4_outlined) meshes.push(o); }});
+      const m4 = new T.Matrix4(), v3 = new T.Vector3();
+      top.updateWorldMatrix(true, true);
+      function lines(node, material, pts) {{
+         const geom = new T.BufferGeometry();
+         geom.setAttribute('position', new T.Float32BufferAttribute(pts, 3));
+         // darker than the (light) volume colour. The edges are drawn before
+         // the tracks (JSROOT: tracks have defaultOrder 1e6) and never write
+         // depth, so tracks stay visible behind densely packed edges.
+         // JSROOT switches depthWrite on again at every camera change: keep it off.
+         const color = material.color ? material.color.clone().multiplyScalar(0.5) : 0x606060,
+               mat = new T.LineBasicMaterial({{ color }});
+         Object.defineProperty(mat, 'depthWrite', {{ get: () => false, set: () => {{}} }});
+         const line = new T.LineSegments(geom, mat);
+         line.defaultOrder = line.renderOrder = -1;
+         line.raycast = () => {{}};    // hovering: tracks and volumes as before
+         node.add(line);
+         return line;
+      }}
+      // copies of the same shape (e.g. the ~6700 strips of a tracker layer, each
+      // a mesh of its own, or one InstancedMesh) get one set of lines per mother
+      // volume: node = where the lines are added, mats = the copies relative to it
+      const groups = new Map();
+      for (const mesh of meshes) {{
+         let node = mesh, mats = [new T.Matrix4()];
+         if (mesh.isInstancedMesh)
+            mats = Array.from({{ length: mesh.count }}, (_, i) => {{ const m = new T.Matrix4(); mesh.getMatrixAt(i, m); return m; }});
+         else {{
+            // mother: first ancestor with more than one daughter
+            let anc = mesh.parent;
+            while (anc && anc !== top && anc.children.length < 2) anc = anc.parent;
+            if (anc) {{ node = anc; mats = [new T.Matrix4().copy(anc.matrixWorld).invert().multiply(mesh.matrixWorld)]; }}
+         }}
+         const key = node.uuid + mesh.geometry.uuid;
+         if (!groups.has(key)) groups.set(key, {{ node, geom: mesh.geometry, material: mesh.material, mats: [] }});
+         groups.get(key).mats.push(...mats);
+         mesh.material.visible = false;
+         mesh.g4_outlined = true;
+      }}
+      const lod = [];   // many copies (strips): drawn only when they can be told apart
+      for (const g of groups.values()) {{
+         const e = edges(g.geom), n = g.mats.length;
+         if (!e.length) continue;
+         const pts = new Float32Array(e.length * n), box = new T.Box3();
+         g.mats.forEach((m, i) => {{
+            for (let j = 0, o = i * e.length; j < e.length; j += 3, o += 3) {{
+               v3.set(e[j], e[j + 1], e[j + 2]).applyMatrix4(m);
+               box.expandByPoint(v3);
+               pts[o] = v3.x; pts[o + 1] = v3.y; pts[o + 2] = v3.z;
+            }}
+         }});
+         const strips = lines(g.node, g.material, pts);
+         if (n > 20) {{
+            // the outline of all copies together (e.g. the layer) is always
+            // drawn; the copies themselves only when neighbouring copies are
+            // at least 4 pixels apart on the screen, otherwise thousands of
+            // strip edges fill the layer like a solid plane
+            const a = box.min, b = box.max, c = [];
+            for (const [p1, p2] of [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]])
+               for (const k of [p1, p2])
+                  c.push(k & 1 ? b.x : a.x, k & 2 ? b.y : a.y, k & 4 ? b.z : a.z);
+            lines(g.node, g.material, c);
+            // pitch: distance of the first copy to its nearest neighbour
+            const p0 = new T.Vector3().setFromMatrixPosition(g.mats[0]), p1 = new T.Vector3(), q = new T.Vector3();
+            let best = Infinity;
+            for (let i = 1; i < n; ++i) {{
+               const d = q.setFromMatrixPosition(g.mats[i]).distanceTo(p0);
+               if (d > 0 && d < best) {{ best = d; p1.copy(q); }}
+            }}
+            if (best < Infinity) lod.push({{ node: g.node, strips, p0, p1 }});
+         }}
+      }}
+      if (lod.length && !p.g4_lod) {{
+         // decided anew before every picture JSROOT draws (rotation, zoom)
+         const w0 = new T.Vector3(), w1 = new T.Vector3(), dir = new T.Vector3(),
+               render = p.render3D;
+         p.g4_lod = lod;
+         p.render3D = function(...args) {{
+            const cam = this.getCamera?.(), ctrl = this.getControls?.(),
+                  h = ctrl?.renderer?.domElement?.clientHeight || 500;
+            if (cam && ctrl?.target) {{
+               const cm_per_pixel = cam.isOrthographicCamera ? (cam.top - cam.bottom) / cam.zoom / h
+                  : 2 * cam.position.distanceTo(ctrl.target) * Math.tan(cam.fov * Math.PI / 360) / h;
+               cam.getWorldDirection(dir);
+               for (const l of this.g4_lod) {{
+                  l.node.updateWorldMatrix(true, false);
+                  w0.copy(l.p0).applyMatrix4(l.node.matrixWorld);
+                  w1.copy(l.p1).applyMatrix4(l.node.matrixWorld).sub(w0);
+                  w1.addScaledVector(dir, -w1.dot(dir));   // pitch seen on the screen
+                  l.strips.visible = w1.length() > 4 * cm_per_pixel;
+               }}
+            }}
+            return render.apply(this, args);
+         }};
+      }}
       p.render3D(0);
    }}
    function sharpen(p) {{
@@ -217,50 +478,47 @@ def display3d_html(pmin=0.0, width=700, height=700, view=None):
          return trk.concat(ints.filter(t => !t.object.geo_object));
       }};
    }}
-   function tracks(d) {{
-      // one TPolyLine3D per track; the list option is shown as tooltip
+   function tracks(...data) {{
+      // one TPolyLine3D per track (and per outline of a volume with energy
+      // deposit); the list option is shown as tooltip
       const lst = {{ _typename: 'TList', name: 'tracks', arr: [], opt: [] }};
-      let o = 0;
-      d.n.forEach((n, i) => {{
-         lst.arr.push({{ _typename: 'TPolyLine3D', fN: n, fP: d.p.slice(3 * o, 3 * (o + n)),
-                        fLineColor: d.c[i], fLineWidth: 1, fLineStyle: 1, fOption: '' }});
-         lst.opt.push(d.l[i]);
-         o += n;
-      }});
+      for (const d of data) {{
+         let o = 0;
+         d.n.forEach((n, i) => {{
+            lst.arr.push({{ _typename: 'TPolyLine3D', fN: n, fP: d.p.slice(3 * o, 3 * (o + n)),
+                           fLineColor: d.c[i], fLineWidth: 1, fLineStyle: 1, fOption: '' }});
+            lst.opt.push(d.l[i]);
+            o += n;
+         }});
+      }}
       return lst;
    }}
    function run(Core) {{
       Core.settings.HandleKeys = false;
-      Promise.all([{_zip(jgeo)}, {_zip(jtrk)}])
-         .then(([jg, jt]) => Core.draw('{div}', Core.parse(jg), 'transp80;axis')
-                                 .then(p => p.drawExtras(tracks(JSON.parse(jt))).then(() => {{ restore(p); sharpen(p); save(p); }})))
+      Promise.all([{_zip(jgeo)}, {_zip(jtrk)}, {_zip(jdep)}, {_zip(jhel)}])
+         .then(([jg, jt, jd, jh]) => Core.draw('{div}', Core.parse(jg), '{_VIEW3D_OPTIONS}')
+            .then(p => p.drawExtras(tracks(JSON.parse(jt), JSON.parse(jd), JSON.parse(jh)))
+               .then(() => {{ outline(p, Core); if (!restore(p)) start(p); sharpen(p); save(p); }})))
          .catch(fail);
    }}
-   const servers = ['/static/', 'https://root.cern/js/7.11.0/', 'https://jsroot.gsi.de/7.11.0/'],
-         path = 'build/jsroot';
-   if (typeof JSROOT !== 'undefined')
-      run(JSROOT);
-   else if (typeof requirejs !== 'undefined') {{
-      servers.forEach((s, i) => {{ servers[i] = s + path; }});
-      requirejs.config({{ paths: {{ 'jsroot': servers }} }})(['jsroot'], run, fail);
-   }} else {{
-      const config = document.getElementById('jupyter-config-data');
-      if (config)
-         servers[0] = (JSON.parse(config.innerHTML || '{{}}')?.baseUrl || '/') + 'static/';
-      else
-         servers.shift();
-      (function load() {{
-         if (!servers.length) return fail('could not load JSROOT');
-         import(servers.shift() + path + '.js').then(() => run(JSROOT), load);
-      }})();
-   }}
-}})();
+{_JSROOT_LOADER}}})();
 </script>"""
 
 
-def show3d(pmin=0.0, width=700, height=700):
-    """show the interactive 3D view of the last event (tracks with p >= pmin GeV)"""
-    display(HTML(display3d_html(pmin, width, height)))
+def show3d(pmin=0.0, width=700, height=700, center=None, size=None, plane='xz', deposits=False):
+    """show the interactive 3D view of the last event (tracks with p >= pmin GeV)
+
+    It starts looking at a plane, with parallel projection:
+    plane:    'xz' (x to the right, z up), 'xy' (x to the right, y up) or
+              'yz' (y to the right, z up)
+    center:   (x, y, z) [cm] in the middle of the view, e.g. crossing(x=45);
+              default: the middle of the detector
+    size:     width of the view in cm, e.g. 0.3 to see the strips of a layer;
+              default: the whole detector
+    deposits: outline the volumes with energy deposit in red
+    """
+    display(HTML(display3d_html(pmin, width, height, center=center, size=size,
+                                plane=plane, deposits=deposits)))
 
 
 # --- pictures of ROOT canvases ---------------------------------------------
@@ -281,6 +539,80 @@ def _canvas_png(pad):
 def side_view_png(app):
     """PNG picture of the application's canvas (side view)"""
     return _canvas_png(app.GetDrawPad())
+
+
+# --- zoomed views: crossing point, volumes with energy deposit -------------
+
+if not hasattr(ROOT, 'g4_crossing'):
+    ROOT.gInterpreter.Declare(r'''
+#include <vector>
+#include <string>
+#include <map>
+#include "TGeoManager.h"
+#include "TGeoBBox.h"
+#include "TVirtualGeoTrack.h"
+#include "TParticle.h"
+#include "TString.h"
+// first point where a primary particle of the last event crosses the plane
+// coordinate `axis` (0: x, 1: y, 2: z) = value; empty if none does
+std::vector<double> g4_crossing(int axis, double value) {
+   for (Int_t i = 0; i < gGeoManager->GetNtracks(); ++i) {
+      TVirtualGeoTrack *trk = gGeoManager->GetTrack(i);
+      TParticle *part = (TParticle *)trk->GetParticle();
+      if (!part || part->GetFirstMother() >= 0)
+         continue;
+      for (Int_t k = 1; k < trk->GetNpoints(); ++k) {
+         const Double_t *a = trk->GetPoint(k - 1), *b = trk->GetPoint(k);
+         if ((a[axis] - value) * (b[axis] - value) > 0 || a[axis] == b[axis])
+            continue;
+         const double f = (value - a[axis]) / (b[axis] - a[axis]);
+         return {a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]), a[2] + f * (b[2] - a[2])};
+      }
+   }
+   return {};
+}
+// outlines (12 box edges) of the volumes with energy deposit, in the format
+// of g4_tracks_json: one line through the corners per volume
+std::string g4_deposits_json(const std::map<std::string, double> &dep, int color) {
+   std::string n, c, l, p;
+   for (const auto &[path, e] : dep) {
+      // skip invalid paths and the world volume (level 0)
+      if (e <= 0 || path.empty() || path[0] != '/' || !gGeoManager->CheckPath(path.c_str()) ||
+          !gGeoManager->cd(path.c_str()) || gGeoManager->GetLevel() == 0)
+         continue;
+      TGeoBBox *box = (TGeoBBox *)gGeoManager->GetCurrentVolume()->GetShape();
+      const Double_t *o = box->GetOrigin();
+      double x[8][3];
+      for (int k = 0; k < 8; ++k) {
+         double loc[3] = {o[0] + (k & 1 ? 1 : -1) * box->GetDX(), o[1] + (k & 2 ? 1 : -1) * box->GetDY(),
+                          o[2] + (k & 4 ? 1 : -1) * box->GetDZ()};
+         gGeoManager->LocalToMaster(loc, x[k]);
+      }
+      if (!n.empty()) { n += ','; c += ','; l += ','; }
+      n += "16";
+      c += std::to_string(color);
+      l += TString::Format("\"%s  E = %.4g MeV\"", path.c_str(), 1000 * e).Data();
+      // a path through all corners that covers the 12 edges
+      for (int k : {0, 1, 3, 2, 0, 4, 5, 7, 6, 4, 5, 1, 3, 7, 6, 2})
+         p += TString::Format(p.empty() ? "%.4f,%.4f,%.4f" : ",%.4f,%.4f,%.4f", x[k][0], x[k][1], x[k][2]).Data();
+   }
+   gGeoManager->CdTop();
+   return "{\"n\":[" + n + "],\"c\":[" + c + "],\"l\":[" + l + "],\"p\":[" + p + "]}";
+}
+''')
+
+
+def crossing(x=None, y=None, z=None):
+    """point (x, y, z) [cm] where the primary particle of the last event first
+       crosses a plane, e.g. crossing(x=45): the plane x = 45 cm"""
+    given = [(i, v) for i, v in enumerate((x, y, z)) if v is not None]
+    if len(given) != 1:
+        raise ValueError('give exactly one of x, y, z, e.g. crossing(x=45)')
+    point = list(ROOT.g4_crossing(*given[0]))
+    if not point:
+        raise ValueError(f"the primary particle of the last event does not cross "
+                         f"{'xyz'[given[0][0]]} = {given[0][1]} cm")
+    return tuple(point)
 
 
 # --- controls -------------------------------------------------------------
@@ -363,24 +695,50 @@ def _histograms(skip):
             if obj.InheritsFrom('TH1') and obj.GetName() not in skip]
 
 
-def _histograms_png(hists, canvas):
-    """draw the histograms into a grid on canvas and return a PNG picture;
-       the current pad of the macro (gPad) is left unchanged"""
-    saved = ROOT.TVirtualPad.Pad()
-    try:
+class _KeepPad:
+    """leaves the current pad (gPad) unchanged, also if it is none: creating a
+       canvas makes it the current pad, and the macro would draw into it
+       (e.g. the fitted helix of tracking2.C into a hidden histogram canvas)"""
+    def __enter__(self):
+        self.saved = ROOT.TVirtualPad.Pad()
+
+    def __exit__(self, *args):
+        if self.saved:
+            self.saved.cd()
+        else:
+            ROOT.gInterpreter.ProcessLine('TVirtualPad::Pad() = nullptr;')
+
+
+def _histograms_html(hists, canvas):
+    """draw the histograms into a grid on canvas and return it as an interactive
+       JSROOT view (HTML); the current pad of the macro (gPad) is left unchanged"""
+    with _KeepPad():
         cols = min(len(hists), 3)
         rows = (len(hists) + cols - 1) // cols
-        canvas.SetCanvasSize(320 * cols, 260 * rows)
+        width, height = 320 * cols, 260 * rows
+        canvas.SetCanvasSize(width, height)
         canvas.Clear()
         canvas.Divide(cols, rows)
         for i, h in enumerate(hists):
             canvas.cd(i + 1)
             h.Draw('colz' if h.InheritsFrom('TH2') else '')
         canvas.Update()
-        return _canvas_png(canvas)
-    finally:
-        if saved:
-            saved.cd()
+        json = str(ROOT.TBufferJSON.ToJSON(canvas, 23))
+    div = 'g4hist_' + uuid.uuid4().hex
+    return f"""
+<div id="{div}" style="width:{width}px; height:{height}px; position:relative"></div>
+<script>
+(function() {{
+   function fail(err) {{
+      const el = document.getElementById('{div}');
+      if (el) el.textContent = 'histogram display failed: ' + err;
+   }}
+   function run(Core) {{
+      Core.settings.HandleKeys = false;
+      {_zip(json)}.then(j => Core.draw('{div}', Core.parse(j), '')).catch(fail);
+   }}
+{_JSROOT_LOADER}}})();
+</script>"""
 
 
 # std::cout and printf are buffered: flush them, or the last lines written by a
@@ -440,8 +798,9 @@ def run_macro(macro, interval=2.0, pmin=0.0):
         hists = _histograms(skip)
         if hists:
             if not state['canvas']:
-                state['canvas'] = ROOT.TCanvas('run_macro_histograms', 'histograms', 960, 520)
-            hist_view.update(Image(data=_histograms_png(hists, state['canvas']), format='png'))
+                with _KeepPad():
+                    state['canvas'] = ROOT.TCanvas('run_macro_histograms', 'histograms', 960, 520)
+            hist_view.update(HTML(_histograms_html(hists, state['canvas'])))
         state['shown'] = now
 
     def hook():

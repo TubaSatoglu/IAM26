@@ -9,8 +9,8 @@
 #include "TGeoMatrix.h"
 #include "TMatrixTSym.h"
 #include "THelix.h"
-#include "TMinuit.h"
-#include "TList.h"
+#include "TMinuitMinimizer.h"
+#include "Math/Functor.h"
 #include "TPad.h"
 
 #include <cassert>
@@ -62,7 +62,7 @@ private:
 class Track {
 public:
   Track(double R, double x0, double z0) :
-    fR(R), fX0(x0), fZ0(z0),fCov(3) {}
+    fR(R), fX0(x0), fZ0(z0),fCov(3),fCovStatus(0) {}
   
   THelix* helix() const;
   
@@ -81,13 +81,13 @@ public:
 
 
   double cov(int i, int j) const { return fCov(i,j);}
-  
+  int covStatus() const { return fCovStatus;}   // Minuit: 3 accurate, 2 forced pos-def, 1 approximate
   void setParameters(double a, double b, double c) {
     fR  = a;
     fX0 = b;
     fZ0 = c;
   }
-  
+  void setCovStatus(int s) { fCovStatus = s;}
   void setCov(int i, int j, double c) { fCov(i,j) = c;}
   
   double x(double lambda) const { return 0;}//needs changes
@@ -105,10 +105,10 @@ public:
     app->Field(x,bfield);
     return bfield[1]/10;
   }
-
 private:
   double fR, fX0, fZ0;
   TMatrixDSym fCov;
+  int fCovStatus;
 };
 
 THelix* Track::helix() const {
@@ -311,7 +311,7 @@ void plotResdiuals(TObjArray* clusters) {
 Track* gTrack;
 const std::vector<Cluster*> *gClusters;
 
-void fcn(Int_t &, Double_t *, Double_t &f, Double_t *par, Int_t) {
+double fcn(const double* par) {
   //set new track parameters:
   gTrack->setParameters(par[0],par[1],par[2]);
   //std::cout << "track: r,x0,z0 = " << fTrack->r() << ", " << fTrack->x0() << ", " << fTrack->z0() << '\n'; 
@@ -330,35 +330,35 @@ void fcn(Int_t &, Double_t *, Double_t &f, Double_t *par, Int_t) {
     chi2 += (dZ*dZ)/c->errZ()/c->errZ() + dX*dX*1e6;
   }
   //std::cout << "Chi2:  " << chi2 << '\n';
-  f = chi2;
+  return chi2;
 }
 
 
 Track* fitTrack(const std::vector<Cluster*>& clusters) {
   gTrack = new Track(100,-50,100);
   gClusters = &clusters;
-  
-  TMinuit * minuit = new TMinuit(3);
-  
-  minuit->SetFCN(&fcn);
-  //minuit->DefineParameter(0,"Curvature",gTrack->curvature(),0.00001,0,0);
-  //minuit->DefineParameter(1,"Phi0",gTrack->phi0(),0.001,0,0);
-  //minuit->DefineParameter(2,"D0",gTrack->d0(),0.1,0,0); 
-  minuit->DefineParameter(0,"R",(gTrack->charge() * gTrack->r()),1,0,0);
-  minuit->DefineParameter(1,"X0",gTrack->x0(),1,0,0);
-  minuit->DefineParameter(2,"Z0",gTrack->z0(),1,0,0);
-  minuit->SetPrintLevel(1);
-  int iret = minuit->Migrad();
-  //minuit->PrintResults(1,0);
-  if(iret != 0) {
+  TMinuitMinimizer minimizer(ROOT::Minuit::kMigrad, 3);   // Minuit with MIGRAD
+  ROOT::Math::Functor chi2(&fcn, 3);                       // chi2 with 3 parameters
+  minimizer.SetFunction(chi2);
+  //minimizer.SetVariable(0,"Curvature",gTrack->curvature(),0.00001);
+  //minimizer.SetVariable(1,"Phi0",gTrack->phi0(),0.001);
+  //minimizer.SetVariable(2,"D0",gTrack->d0(),0.1); 
+  minimizer.SetVariable(0,"R",(gTrack->charge() * gTrack->r()),1);
+  minimizer.SetVariable(1,"X0",gTrack->x0(),1);
+  minimizer.SetVariable(2,"Z0",gTrack->z0(),1);
+  minimizer.SetPrintLevel(2);    // 2: MIGRAD output as with TMinuit
+  bool ok = minimizer.Minimize();
+  //minimizer.PrintResults();
+  if(!ok) {
     std::cout << "track fit failed.\n";
     gTrack->setParameters(1.0e10,0,0);
   } else {
-    std::vector<double> cov(9);
-    minuit->mnemat(&cov.front(),3);
+    const double* p = minimizer.X();   // best parameters
+    gTrack->setParameters(p[0],p[1],p[2]);
+    gTrack->setCovStatus(minimizer.CovMatrixStatus());
     for(int i = 0 ; i < 3 ; ++i) {
       for(int j = i ; j < 3; ++j) {
-	gTrack->setCov(i,j,cov[i*3+j]);
+        gTrack->setCov(i,j,minimizer.CovMatrix(i,j));
       }
     }
   }

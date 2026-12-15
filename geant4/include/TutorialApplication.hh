@@ -73,6 +73,14 @@ class TutorialApplication : public TVirtualMCApplication {
   virtual void PostTrack();
   virtual void FinishPrimary() { ; }
   virtual void FinishEvent();
+  // field at x (kGauss): the field the geometry set with gMC->SetMagField,
+  // e.g. for Track::B() in tracking2.C (the default of the base class is 0)
+  virtual void Field(const Double_t* x, Double_t* b) const {
+    if (gMC && gMC->GetMagField())
+      gMC->GetMagField()->Field(x, b);
+    else
+      b[0] = b[1] = b[2] = 0;
+  }
 
   Double_t TrackingRmax() const { return std::numeric_limits<double>::max(); }
   Double_t TrackingZmax() const { return std::numeric_limits<double>::max(); }
